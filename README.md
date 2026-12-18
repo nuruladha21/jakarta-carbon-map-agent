@@ -10,7 +10,7 @@ UST Agentic AI 2026-2 · Final-term project · Nurul Adha (02521132)
 
 ## Use it without reading the code
 
-**Option 1 — deployed app:** open **[DEPLOYED URL]**.
+**Option 1 — deployed app:** open **[(https://jakarta-carbon-map-agent.streamlit.app)]**.
 
 **Option 2 — one command on your own computer** (Python 3.10+ installed):
 
