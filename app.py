@@ -26,6 +26,7 @@ APP_DIR = Path(__file__).parent
 DEMO_FILE = APP_DIR / "data" / "Jakarta_500m_proxies_demo.csv"
 SEOUL_FILE = APP_DIR / "data" / "Seoul_CarbonMap_building_electricity_500m_2022.csv"
 CELL_KM2 = 0.25
+SEOUL_ANNUAL_TCO2 = 18_555_362  # bundled CarbonMap 2022 total, used to flag partial-year uploads
 
 st.set_page_config(page_title="Jakarta Carbon Map Agent", page_icon="🗺️", layout="wide")
 st.markdown("""
@@ -40,8 +41,11 @@ st.markdown("""
 </style>
 <div class="hero"><div>
 <h1>Jakarta Carbon Map Agent<br/>Building-electricity carbon on a 500 m grid, benchmarked against Korea's CarbonMap</h1>
-<p>Type what you want to map → the agents list the data you need and where to get it, check that every layer sits on the right
-cells, estimate Jakarta with two independent methods, and draw the map next to Seoul's metered CarbonMap. You approve every fix,
+<p><b>Why:</b> Seoul has CarbonMap because Korea meters every building. Jakarta has no such data, so this tool
+<b>estimates</b> Jakarta from open data and uses Seoul's metered map only as the benchmark.
+<b>Scope:</b> building electricity only (not gas, heating or transport).</p>
+<p style="margin-top:6px">Type what you want to map → the agents list the data you need, check that every layer sits on the right
+cells, estimate Jakarta with two independent methods, and draw the map next to Seoul. You approve every fix,
 every assumption and the final estimate.</p></div>
 <div class="badges"><span class="badge">A1 Planner</span><span class="badge">A2 Data Catalog</span>
 <span class="badge">A3 Data Check</span><span class="badge">A4 Estimation</span><span class="badge">A5 Map &amp; Compare</span></div></div>
@@ -306,6 +310,13 @@ with tabs[1]:
                                          (m2, c.values_fixed, f"Re-keyed by {c.fix_key} (r = {c.r_after:.2f})")):
                     col.markdown(f"**{show} — {title}**")
                     col.pydeck_chart(deck(polys, vals, class_breaks(vals), clon, clat, show, zoom=9.2), height=330)
+            okl = [k for k, c in S.jk["checks"].items() if c.status in ("ok", "weak")]
+            if okl:
+                with st.expander("🗺️ Preview any aligned layer on the map"):
+                    lay = st.selectbox("Layer", okl, key="prev_layer")
+                    polys, clon, clat = city_polys(S.jk)
+                    v = S.jk["df"][S.jk["checks"][lay].column].to_numpy(dtype=float)
+                    st.pydeck_chart(deck(polys, v, class_breaks(v), clon, clat, lay, zoom=9.2), height=330)
             dead = [k for k, c in S.jk["checks"].items() if c.status == "misaligned"]
             if dead:
                 st.error(f"Excluded from estimation: {', '.join(dead)} — no zone ID in the file can restore them. "
@@ -322,7 +333,14 @@ with tabs[1]:
         if S.sl:
             run_checks(S.sl)
             log("A3 Data Check", "loaded + checked Seoul", SEOUL_FILE.name)
-    sup = sc2.file_uploader("…or upload another Seoul CarbonMap grid", type=["csv", "xls", "xlsx", "zip"], key="seoul_up")
+    sup = sc2.file_uploader(
+        "Optional — upload your own CarbonMap file instead (not needed for the demo)",
+        type=["csv", "xls", "xlsx", "zip"], key="seoul_up",
+        help="For example another year of the same layer. Download from carbonmap.kr → open data (공개 데이터): "
+             "500 m grid, building ELECTRICITY (e_tot), as CSV or zipped shapefile. Gas, heating or transport files "
+             "are a different energy type and will not be used.")
+    sc2.caption("Where to get one: [carbonmap.kr open data ↗](https://carbonmap.kr/gis/openGis.do) — building "
+                "electricity, 500 m grid. The file must cover a full year to compare with Jakarta's annual estimate.")
     if sup and (not S.sl or S.sl["name"] != sup.name):
         S.sl = load_city_safe(sup.name, sup.getvalue())
         if S.sl:
@@ -349,6 +367,11 @@ with tabs[2]:
         usable = {k: v for k in PROXY_KEYS if (v := clean_layer(S.jk, k)) is not None}
         blocked = {k: layer_status(S.jk, k) for k in PROXY_KEYS if k not in usable}
         st.markdown("**Usable proxies:** " + (", ".join(usable) or "none"))
+        waiting = [k for k in PROXY_KEYS if S.jk["checks"].get(k) is not None
+                   and S.jk["checks"][k].status == "misaligned_fixable" and not S.jk["approved"].get(k)]
+        if waiting:
+            st.warning(f"**{', '.join(waiting)}** can be used only after you approve the proposed fix in tab 2 "
+                       "(\"Human control point — approve fixes\"). Until then these layers are left out.")
         if blocked:
             st.caption("Not usable: " + " · ".join(f"{k}: {v}" for k, v in blocked.items()))
         sel = st.multiselect("Proxies to use (Method A)", list(usable), default=list(usable))
@@ -484,6 +507,16 @@ with tabs[3]:
             extra["range"] = [f"{a:,.0f} – {b:,.0f}" for a, b in zip(r[lo], r[hi])]
 
         if sl_ok:
+            e_t = np.nansum(S.sl["df"][S.sl["checks"]["TARGET"].column].to_numpy(dtype=float))
+            st.caption(f"Seoul reference in use: **{S.sl['name']}** — total {e_t:,.0f} tCO₂ "
+                       f"({e_t / ef_kr / 1e6:,.1f} TWh). Jakarta estimate: {np.nansum(jk_vals):,.0f} {unit}.")
+            if e_t < 0.5 * SEOUL_ANNUAL_TCO2:
+                st.warning(f"This Seoul file totals {e_t / 1e6:.2f} MtCO₂, far below a full year "
+                           f"(≈{SEOUL_ANNUAL_TCO2 / 1e6:.1f} MtCO₂ in 2022). It is probably one month or part of the city, "
+                           "so it cannot be compared with Jakarta's annual estimate.")
+            if legend_mode == "relative":
+                st.caption("Legend is **relative**: colours are ranked within each city, so a file with smaller numbers "
+                           "looks the same. Switch to **absolute** to see differences in size.")
             left, right = st.columns(2)
         else:
             left, right = st.container(), None
