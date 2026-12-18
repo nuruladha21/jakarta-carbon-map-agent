@@ -53,7 +53,7 @@ every assumption and the final estimate.</p></div>
 
 # ------------------------------------------------------------------ state
 S = st.session_state
-for k, v in {"plan": None, "audit": [], "jk": None, "sl": None, "result": None, "accepted": False}.items():
+for k, v in {"plan": None, "audit": [], "jk": None, "sl": None, "result": None, "accepted": False, "runs": []}.items():
     S.setdefault(k, v)
 
 
@@ -158,6 +158,16 @@ def city_polys(city: dict):
     df = city["df"]
     area = tuple(df["Shape_Area"].values) if "Shape_Area" in df.columns else None
     return polygons_cached(tuple(df[city["x"]].values), tuple(df[city["y"]].values), city["crs"], area)
+
+
+def ab_pair(r: pd.DataFrame):
+    """Method A and Method B per cell on the same scale (MWh if a PLN total exists, else share of the city)."""
+    if "B_MWh" not in r:
+        return None
+    b = r["B_MWh"].to_numpy(float)
+    if "A_MWh" in r:
+        return r["A_MWh"].to_numpy(float), b, "MWh/yr"
+    return r["A_share"].to_numpy(float), b / np.nansum(b), "share"
 
 
 def progress_steps():
@@ -448,6 +458,26 @@ with tabs[2]:
                           "floors": None if has_h else floors, "eui": eui, "ef_jakarta": ef_id,
                           "fixes_approved": {k: v for k, v in S.jk["approved"].items() if v}}
             log("A4 Estimation", "ran", json.dumps(S.settings))
+            # ---- keep a summary of every run so the researcher can compare them
+            a_col = "A_MWh" if "A_MWh" in res else "A_share"
+            a_share = res[a_col].to_numpy(float) / max(np.nansum(res[a_col].to_numpy(float)), 1e-12)
+            n_top = max(1, int(round(0.10 * np.isfinite(a_share).sum())))
+            S.runs.append({
+                "Run": len(S.runs) + 1,
+                "Time": datetime.now().strftime("%H:%M:%S"),
+                "Proxies": ", ".join(sel),
+                "Weights": wmode if wmode != "Custom" else ", ".join(f"{k} {weights[k]:.2f}" for k in sel),
+                "PLN (MWh)": f"{pln:,.0f}" if pln > 0 else "—",
+                "Floors": "height" if has_h else floors,
+                "EUI": eui,
+                "A total (TWh)": round(res["A_MWh"].sum() / 1e6, 2) if "A_MWh" in res else "shares only",
+                "B total (TWh)": round(res["B_MWh"].sum() / 1e6, 2) if "B_MWh" in res else None,
+                "B ÷ PLN": round(res["B_MWh"].sum() / pln, 2) if ("B_MWh" in res and pln > 0) else None,
+                "A vs B (Spearman)": round(spearman(res[a_col], res["B_MWh"]), 2) if "B_MWh" in res else None,
+                "_share": a_share,
+                "_top": set(np.argsort(-np.nan_to_num(a_share, nan=-1))[:n_top].tolist()),
+            })
+            log("A4 Estimation", "run saved for comparison", f"run {len(S.runs)}")
 
         r = S.result
         if r is not None:
@@ -465,6 +495,86 @@ with tabs[2]:
                             help="Do the two independent methods agree on WHERE electricity is used?")
             if "B_MWh" in r and pln > 0 and not (0.5 <= r.B_MWh.sum() / pln <= 2):
                 st.warning("Bottom-up total is more than 2× off the PLN total — floors or EUI assumptions are unrealistic.")
+
+            # ---- how close are Method A and Method B?
+            pair = ab_pair(r)
+            if pair is not None:
+                a, b, u = pair
+                ok = np.isfinite(a) & np.isfinite(b) & (a > 0) & (b > 0)
+                ratio = b[ok] / a[ok]
+                within2 = float(np.mean((ratio >= 0.5) & (ratio <= 2)))
+                n_top = max(1, int(round(0.10 * ok.sum())))
+                ta = set(np.argsort(-np.nan_to_num(a, nan=-1))[:n_top]); tb = set(np.argsort(-np.nan_to_num(b, nan=-1))[:n_top])
+                overlap = len(ta & tb) / n_top
+                rho = spearman(a, b)
+                st.markdown("**📐 Method A vs Method B — two independent methods, how close are they?**")
+                st.caption("Method A splits the city total by proxies (night light, population, buildings, roads). "
+                           "Method B builds each cell up from floor area × EUI. They use different assumptions, so "
+                           "agreement between them is evidence; disagreement shows where to look closer."
+                           + ("" if u == "MWh/yr" else " No PLN total yet, so both are compared as shares of the city."))
+                k = st.columns(4)
+                if u == "MWh/yr":
+                    k[0].metric("Totals: B vs A", f"{np.nansum(b) / np.nansum(a):.2f}×",
+                                f"A {np.nansum(a) / 1e6:,.2f} · B {np.nansum(b) / 1e6:,.2f} TWh", delta_color="off")
+                else:
+                    k[0].metric("Totals: B vs A", "—", "enter a PLN total", delta_color="off")
+                k[1].metric("Same ranking of cells (Spearman)", f"{rho:.2f}", help="1 = identical order of cells, 0 = unrelated.")
+                k[2].metric("Cells where A and B differ < 2×", f"{within2:.0%}")
+                k[3].metric("Same top-10 % hotspots", f"{overlap:.0%}")
+                if rho >= 0.8 and within2 >= 0.7:
+                    st.success("The two methods agree well on where electricity is used.")
+                elif rho >= 0.6:
+                    st.info("The two methods broadly agree, but differ in some cells — see the A vs B maps in tab 4.")
+                else:
+                    st.warning("The two methods disagree — check the proxies, weights, floors and EUI before accepting.")
+                import altair as alt
+                pts = pd.DataFrame({"Method A": a[ok], "Method B": b[ok]})
+                if len(pts) > 4000:
+                    pts = pts.sample(4000, random_state=0)
+                lo_, hi_ = float(min(pts.min())), float(max(pts.max()))
+                sc = alt.Scale(type="log", domain=[lo_, hi_])
+                dots = alt.Chart(pts).mark_circle(size=12, opacity=0.35).encode(
+                    x=alt.X("Method A", scale=sc, title=f"Method A per cell ({u})"),
+                    y=alt.Y("Method B", scale=sc, title=f"Method B per cell ({u})"))
+                line = alt.Chart(pd.DataFrame({"v": [lo_, hi_]})).mark_line(color="#ef4444", strokeDash=[5, 4]).encode(
+                    x=alt.X("v", scale=sc), y=alt.Y("v", scale=sc))
+                st.altair_chart((dots + line).properties(height=330), width="stretch")
+                st.caption("Each dot is one 500 m cell. On the red line A = B; dots close to the line mean the two "
+                           "methods give the same value for that cell.")
+
+            # ---- compare runs
+            if S.runs:
+                st.markdown("**🔁 Run history — change a setting and run again to compare**")
+                show = pd.DataFrame([{k: v for k, v in run.items() if not k.startswith("_")} for run in S.runs])
+                st.dataframe(show.astype(str), hide_index=True, width="stretch")
+                if len(S.runs) >= 2:
+                    prev, cur = S.runs[-2], S.runs[-1]
+                    changed = [k for k in ("Proxies", "Weights", "PLN (MWh)", "Floors", "EUI")
+                               if str(prev[k]) != str(cur[k])]
+                    keep = len(prev["_top"] & cur["_top"]) / max(len(cur["_top"]), 1)
+                    moved = np.nansum(np.abs(cur["_share"] - prev["_share"])) / 2
+                    st.markdown(f"**What changed from run {prev['Run']} to run {cur['Run']}**")
+                    st.write("Settings changed: " + (", ".join(f"**{k}** {prev[k]} → {cur[k]}" for k in changed)
+                                                    if changed else "none (same settings)"))
+                    c = st.columns(3)
+                    c[0].metric("Top-10 % hotspot cells kept", f"{keep:.0%}",
+                                help="Share of the previous run's top-10 % Method A cells that are still top-10 %.")
+                    c[1].metric("Electricity moved between cells", f"{moved:.1%}",
+                                help="Share of the city total that Method A puts in a different cell than the previous run "
+                                     "(0 % = identical map, 100 % = completely different).")
+                    if isinstance(prev["B total (TWh)"], float) and isinstance(cur["B total (TWh)"], float):
+                        c[2].metric("Method B total", f"{cur['B total (TWh)']:.2f} TWh",
+                                    f"{cur['B total (TWh)'] - prev['B total (TWh)']:+.2f} TWh vs run {prev['Run']}")
+                    if not changed:
+                        st.caption("Same settings give the same result — the estimation is deterministic.")
+                    elif keep >= 0.8 and moved < 0.1:
+                        st.success("The map is robust to this change: hotspots stay in the same places.")
+                    else:
+                        st.info("This change moves the hotspots noticeably — record why you chose these settings.")
+                if st.button("Clear run history"):
+                    S.runs = []
+                    log("Researcher", "cleared run history")
+                    st.rerun()
             st.markdown("**Human control point — accept the estimate**")
             acc = st.checkbox("I have reviewed the data check, assumptions and totals, and accept this estimate for mapping/export.",
                               value=S.accepted)
@@ -545,6 +655,24 @@ with tabs[3]:
             rows.append(stats(seoul_vals, "Seoul (metered)"))
         st.markdown(f"##### Summary ({unit})")
         st.dataframe(pd.DataFrame(rows).round(2), hide_index=True, width="stretch")
+        pair = ab_pair(r)
+        if pair is not None:
+            st.markdown("##### Method A vs Method B on the map — same legend for both")
+            a, b, u = pair
+            abr = class_breaks(a, "absolute", np.concatenate([a, b]))
+            la, lb = st.columns(2)
+            with la:
+                st.markdown("**Method A** — city total split by proxies")
+                mc, lc = st.columns([5, 1])
+                mc.pydeck_chart(deck(polys, a, abr, clon, clat, u, {"cell": r.CELL_ID.values}), height=430)
+                lc.markdown(legend_html(abr, u), unsafe_allow_html=True)
+            with lb:
+                st.markdown("**Method B** — floor area × EUI")
+                mc, lc = st.columns([5, 1])
+                mc.pydeck_chart(deck(polys, b, abr, clon, clat, u, {"cell": r.CELL_ID.values}), height=430)
+                lc.markdown(legend_html(abr, u), unsafe_allow_html=True)
+            st.caption("Where both maps show the same colour, the two methods agree. Method B is sharper because it "
+                       "follows individual buildings; Method A is smoother because night light and population spread out.")
         if seoul_vals is not None and "tCO2" in col:
             st.info(f"Carbon comparison mixes two things: electricity use **and** grid carbon intensity "
                     f"(Jakarta {ef_id} vs Korea {ef_kr} tCO₂/MWh). Switch to an MWh layer to compare energy use alone.")
